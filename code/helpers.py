@@ -39,8 +39,12 @@ def build_model_table(weekly, spike_multiple=2.0, spike_window=52):
 
     # Keep only forecasts for the very next week (drops the one 14-day gap at Easter 2011)
     gap_days = (t["target_week"] - t.index.to_series()).dt.days
-    t = t[gap_days == 7].dropna()
-    t["y_spike"] = t["y_spike"].astype(int)
+    t = t[gap_days == 7]
+    # Drop the weeks where a variable is missing (the first 13 weeks, before the 13-week average
+    # exists). y_spike is not used here: it needs 52 weeks of history, so it is missing for the
+    # whole of 2008, and dropping those weeks would remove 2008 from the regressions too.
+    # The weeks without y_spike are left out of the spike classification only (see walk_forward).
+    t = t.dropna(subset=[c for c in t.columns if c != "y_spike"])
 
     # Month of the target week (the calendar is known in advance): 11 dummies, January = reference
     month = pd.Categorical(t["target_week"].dt.month, categories=MONTHS)
@@ -62,10 +66,56 @@ def weather_factors(train, test, anom_cols, min_variance=0.8):
     return f_train, f_test, pca
 
 
+# Grid searched for the random forest, at each step of the expanding window.
+# min_samples_leaf: minimum number of weeks in a leaf (larger = smoother, less over-fitting).
+# max_features: share of the variables considered at each split (1.0 = plain bagging).
+RF_GRID = {"min_samples_leaf": [5, 10, 20, 40], "max_features": [1/3, 2/3, 1.0]}
+
+
+def make_features(train, test, anom_cols, base_cols, min_variance=0.8, use_coldest=True):
+    """Build the two sets of variables for a train/test split: base (past volatility + month)
+    and base + weather. The PCA of the weather is fitted on the training weeks only."""
+    f_train, f_test, pca = weather_factors(train, test, anom_cols, min_variance)
+    weather_cols = list(f_train.columns) + (["coldest_day_anom"] if use_coldest else [])
+    Xb_train, Xb_test = train[base_cols], test[base_cols]
+    Xw_train = pd.concat([Xb_train, f_train, train[["coldest_day_anom"]]], axis=1)[base_cols + weather_cols]
+    Xw_test = pd.concat([Xb_test, f_test, test[["coldest_day_anom"]]], axis=1)[base_cols + weather_cols]
+    return Xb_train, Xb_test, Xw_train, Xw_test, pca
+
+
+def tune_forest(train, anom_cols, base_cols, grid, min_variance=0.8, use_coldest=True,
+                seed=42, n_val_years=2, n_trees=200):
+    """Choose the forest's settings using the training weeks only, in time order.
+    Each of the last n_val_years training years is predicted by forests fitted on the years
+    before it (the PCA is refitted too); the settings with the lowest average MSE win.
+    The base forest and the weather forest are tuned separately, so that each gets its best
+    settings. n_trees is smaller than in the final forest, only to save time."""
+    years = sorted(train["target_week"].dt.year.unique())
+    settings = [(leaf, mf) for leaf in grid["min_samples_leaf"] for mf in grid["max_features"]]
+    mse = {"base": {s: [] for s in settings}, "weather": {s: [] for s in settings}}
+    for val_year in years[-n_val_years:]:
+        inner_train = train[train["target_week"].dt.year < val_year]
+        inner_val = train[train["target_week"].dt.year == val_year]
+        Xb_tr, Xb_val, Xw_tr, Xw_val, _ = make_features(inner_train, inner_val, anom_cols, base_cols,
+                                                        min_variance, use_coldest)
+        for leaf, mf in settings:
+            for kind, X_tr, X_val in [("base", Xb_tr, Xb_val), ("weather", Xw_tr, Xw_val)]:
+                forest = RandomForestRegressor(n_estimators=n_trees, min_samples_leaf=leaf, max_features=mf,
+                                               random_state=seed, n_jobs=-1).fit(X_tr, inner_train["y_logvol"])
+                error = ((inner_val["y_logvol"] - forest.predict(X_val)) ** 2).mean()
+                mse[kind][(leaf, mf)].append(error)
+    # For each kind of forest, keep the settings with the lowest average validation MSE
+    return {kind: min(settings, key=lambda s: np.mean(mse[kind][s])) for kind in mse}
+
+
 def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
-                 seed=42, min_variance=0.8, use_coldest=True, rf_leaf=10):
+                 seed=42, min_variance=0.8, use_coldest=True,
+                 rf_grid=RF_GRID, rf_leaf=10, rf_max_features=1/3):
     """Expanding-window evaluation: for each test year, fit every model on all earlier weeks
-    of the period, then predict that year's weeks. Nothing from the test year is used to fit."""
+    of the period, then predict that year's weeks. Nothing from the test year is used to fit,
+    nor to choose the forest's settings.
+    rf_grid: settings searched for the random forest (see tune_forest). If None, the forest
+    uses the fixed values rf_leaf and rf_max_features instead (used in the robustness checks)."""
     period = table[(table["target_week"] >= start) & (table["target_week"] <= end)]
     rows = []
     for year in sorted(period["target_week"].dt.year.unique()):
@@ -74,25 +124,36 @@ def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
         train = period[period["target_week"].dt.year < year]
         test = period[period["target_week"].dt.year == year]
 
-        f_train, f_test, pca = weather_factors(train, test, anom_cols, min_variance)
-        weather_cols = list(f_train.columns) + (["coldest_day_anom"] if use_coldest else [])
-        Xb_train, Xb_test = train[base_cols], test[base_cols]
-        Xw_train = pd.concat([Xb_train, f_train, train[["coldest_day_anom"]]], axis=1)[base_cols + weather_cols]
-        Xw_test = pd.concat([Xb_test, f_test, test[["coldest_day_anom"]]], axis=1)[base_cols + weather_cols]
+        Xb_train, Xb_test, Xw_train, Xw_test, pca = make_features(train, test, anom_cols, base_cols,
+                                                                  min_variance, use_coldest)
 
         # Regression: next week's log volatility
         ols_base = LinearRegression().fit(Xb_train, train["y_logvol"])
         ols_weather = LinearRegression().fit(Xw_train, train["y_logvol"])
-        rf_base = RandomForestRegressor(n_estimators=500, min_samples_leaf=rf_leaf,
+
+        # Random forest: settings chosen on the training weeks only (or fixed, if rf_grid is None)
+        if rf_grid is None:
+            best = {"base": (rf_leaf, rf_max_features), "weather": (rf_leaf, rf_max_features)}
+        else:
+            best = tune_forest(train, anom_cols, base_cols, rf_grid, min_variance, use_coldest, seed)
+        rf_base = RandomForestRegressor(n_estimators=500, min_samples_leaf=best["base"][0],
+                                        max_features=best["base"][1],
                                         random_state=seed, n_jobs=-1).fit(Xb_train, train["y_logvol"])
-        rf_weather = RandomForestRegressor(n_estimators=500, min_samples_leaf=rf_leaf,
+        rf_weather = RandomForestRegressor(n_estimators=500, min_samples_leaf=best["weather"][0],
+                                           max_features=best["weather"][1],
                                            random_state=seed, n_jobs=-1).fit(Xw_train, train["y_logvol"])
 
         # Classification: is next week a spike? Features are standardised on the training weeks;
         # class_weight="balanced" because spikes are rare.
-        sb, sw = StandardScaler().fit(Xb_train), StandardScaler().fit(Xw_train)
-        logit_base = LogisticRegression(class_weight="balanced", max_iter=2000).fit(sb.transform(Xb_train), train["y_spike"])
-        logit_weather = LogisticRegression(class_weight="balanced", max_iter=2000).fit(sw.transform(Xw_train), train["y_spike"])
+        # Only the training weeks where the spike is defined (52 weeks of history) are used.
+        has_spike = train["y_spike"].notna()
+        y_spike_train = train.loc[has_spike, "y_spike"].astype(int)
+        sb = StandardScaler().fit(Xb_train[has_spike])
+        sw = StandardScaler().fit(Xw_train[has_spike])
+        logit_base = LogisticRegression(class_weight="balanced", max_iter=2000).fit(
+            sb.transform(Xb_train[has_spike]), y_spike_train)
+        logit_weather = LogisticRegression(class_weight="balanced", max_iter=2000).fit(
+            sw.transform(Xw_train[has_spike]), y_spike_train)
 
         rows.append(pd.DataFrame({
             "year": year,
@@ -101,10 +162,13 @@ def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
             "ols_weather": ols_weather.predict(Xw_test),
             "rf_base": rf_base.predict(Xb_test),
             "rf_weather": rf_weather.predict(Xw_test),
-            "y_spike": test["y_spike"],
+            "y_spike": test["y_spike"].astype(int),   # always defined in the test years (2012 onwards)
             "p_base": logit_base.predict_proba(sb.transform(Xb_test))[:, 1],
             "p_weather": logit_weather.predict_proba(sw.transform(Xw_test))[:, 1],
             "n_factors": pca.n_components_,
+            # settings used by the two forests this year (kept for the paper)
+            "rf_base_leaf": best["base"][0], "rf_base_max_features": round(best["base"][1], 2),
+            "rf_weather_leaf": best["weather"][0], "rf_weather_max_features": round(best["weather"][1], 2),
         }, index=test.index))
     return pd.concat(rows), rf_weather, Xw_train.columns
 
