@@ -7,6 +7,7 @@ Code written with the assistance of Claude (Anthropic). AI use is declared in th
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import norm
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
@@ -222,18 +223,31 @@ def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
     return pd.concat(rows), rf_weather, Xw_train.columns
 
 
-def compare_forecasts(y, pred_base, pred_model, hac_lags=4):
+def compare_forecasts(y, pred_base, pred_model, hac_lags=4, nested=False):
     """Out-of-sample comparison of two forecasts of the same target.
     oos_r2 > 0: the model has a lower mean squared error than the base.
     Diebold-Mariano test: regress the loss difference on a constant, with Newey-West
-    standard errors (the weekly losses are autocorrelated). t > 0: the model is better."""
+    standard errors (the weekly losses are autocorrelated). t > 0: the model is better. Two-sided p.
+    Clark-West test (only if nested=True, i.e. the model contains the base, as with a linear model
+    plus extra variables): when the extra variables are useless, the bigger model still pays for
+    estimating their coefficients, so its MSE is expected to be larger and the Diebold-Mariano test
+    rejects too rarely. Clark and West (2007) add back the squared gap between the two forecasts
+    to correct for this. One-sided p: the alternative is that the bigger model forecasts better."""
     loss_base, loss_model = (y - pred_base) ** 2, (y - pred_model) ** 2
     diff = (loss_base - loss_model).to_numpy()
     test = sm.OLS(diff, np.ones(len(diff))).fit(cov_type="HAC", cov_kwds={"maxlags": hac_lags})
-    return {
+    result = {
         "mse_base": loss_base.mean(),
         "mse_model": loss_model.mean(),
         "oos_r2": 1 - loss_model.mean() / loss_base.mean(),
         "dm_t": float(test.tvalues[0]),
         "dm_p": float(test.pvalues[0]),
+        "cw_t": np.nan,
+        "cw_p": np.nan,
     }
+    if nested:
+        adjusted = (loss_base - (loss_model - (pred_base - pred_model) ** 2)).to_numpy()
+        cw = sm.OLS(adjusted, np.ones(len(adjusted))).fit(cov_type="HAC", cov_kwds={"maxlags": hac_lags})
+        result["cw_t"] = float(cw.tvalues[0])
+        result["cw_p"] = float(norm.sf(cw.tvalues[0]))   # one-sided
+    return result
