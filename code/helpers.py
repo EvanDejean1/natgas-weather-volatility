@@ -1,4 +1,6 @@
-"""Functions shared by the modelling and figure notebooks.
+"""Functions used by the modelling notebook (03_model.ipynb): building the forecast table,
+the weather factors, the tuning of the models, the expanding-window evaluation and the
+comparison of forecasts. Several of them are called from more than one place.
 
 Code written with the assistance of Claude (Anthropic). AI use is declared in the appendix of the paper.
 """
@@ -8,7 +10,9 @@ import statsmodels.api as sm
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.metrics import log_loss
 from sklearn.preprocessing import StandardScaler
+from sklearn.utils.class_weight import compute_sample_weight
 
 MONTHS = list(range(1, 13))
 
@@ -108,14 +112,57 @@ def tune_forest(train, anom_cols, base_cols, grid, min_variance=0.8, use_coldest
     return {kind: min(settings, key=lambda s: np.mean(mse[kind][s])) for kind in mse}
 
 
+# Grid searched for the logistic regression, at each step of the expanding window.
+# C is the inverse of the penalty on the coefficients (L2): small C = strong penalty, coefficients
+# pulled towards zero; large C = weak penalty, close to an unpenalised logistic regression.
+LOGIT_C_GRID = [0.001, 0.01, 0.1, 1.0, 10.0, 100.0]
+
+
+def fit_logit(X, y, C):
+    """Standardise the variables on the given weeks, then fit a logistic regression with an L2
+    penalty of strength 1/C. class_weight="balanced" because spikes are rare."""
+    scaler = StandardScaler().fit(X)
+    model = LogisticRegression(C=C, class_weight="balanced", max_iter=5000).fit(scaler.transform(X), y)
+    return scaler, model
+
+
+def tune_logit(train, anom_cols, base_cols, grid, min_variance=0.8, use_coldest=True, n_val_years=2):
+    """Choose the penalty C of the two logistic regressions using the training weeks only, in time
+    order (same scheme as tune_forest). Only weeks where the spike is defined are used.
+    Score: log loss weighted like the training (each class counts equally), so that a model is not
+    rewarded for simply predicting "no spike". Lower is better."""
+    train = train[train["y_spike"].notna()]
+    years = sorted(train["target_week"].dt.year.unique())
+    loss = {"base": {c: [] for c in grid}, "weather": {c: [] for c in grid}}
+    for val_year in years[-n_val_years:]:
+        inner_train = train[train["target_week"].dt.year < val_year]
+        inner_val = train[train["target_week"].dt.year == val_year]
+        Xb_tr, Xb_val, Xw_tr, Xw_val, _ = make_features(inner_train, inner_val, anom_cols, base_cols,
+                                                        min_variance, use_coldest)
+        y_tr, y_val = inner_train["y_spike"].astype(int), inner_val["y_spike"].astype(int)
+        if y_tr.nunique() < 2:   # no spike at all in these training weeks: nothing to learn from
+            continue
+        weights = compute_sample_weight("balanced", y_val)
+        for C in grid:
+            for kind, X_tr, X_val in [("base", Xb_tr, Xb_val), ("weather", Xw_tr, Xw_val)]:
+                scaler, model = fit_logit(X_tr, y_tr, C)
+                p = model.predict_proba(scaler.transform(X_val))[:, 1]
+                loss[kind][C].append(log_loss(y_val, p, sample_weight=weights, labels=[0, 1]))
+    if not loss["base"][grid[0]]:   # no usable validation year: keep scikit-learn's default
+        return {"base": 1.0, "weather": 1.0}
+    return {kind: min(grid, key=lambda c: np.mean(loss[kind][c])) for kind in loss}
+
+
 def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
                  seed=42, min_variance=0.8, use_coldest=True,
-                 rf_grid=RF_GRID, rf_leaf=10, rf_max_features=1/3):
+                 rf_grid=RF_GRID, rf_leaf=10, rf_max_features=1/3, logit_grid=LOGIT_C_GRID):
     """Expanding-window evaluation: for each test year, fit every model on all earlier weeks
     of the period, then predict that year's weeks. Nothing from the test year is used to fit,
     nor to choose the forest's settings.
     rf_grid: settings searched for the random forest (see tune_forest). If None, the forest
-    uses the fixed values rf_leaf and rf_max_features instead (used in the robustness checks)."""
+    uses the fixed values rf_leaf and rf_max_features instead (used in the robustness checks).
+    logit_grid: values of C searched for the logistic regression (see tune_logit). If None, C = 1,
+    scikit-learn's default."""
     period = table[(table["target_week"] >= start) & (table["target_week"] <= end)]
     rows = []
     for year in sorted(period["target_week"].dt.year.unique()):
@@ -143,17 +190,17 @@ def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
                                            max_features=best["weather"][1],
                                            random_state=seed, n_jobs=-1).fit(Xw_train, train["y_logvol"])
 
-        # Classification: is next week a spike? Features are standardised on the training weeks;
-        # class_weight="balanced" because spikes are rare.
-        # Only the training weeks where the spike is defined (52 weeks of history) are used.
+        # Classification: is next week a spike? Penalty C chosen on the training weeks only
+        # (or C = 1 if logit_grid is None). Only the training weeks where the spike is defined
+        # (52 weeks of history) are used.
+        if logit_grid is None:
+            best_C = {"base": 1.0, "weather": 1.0}
+        else:
+            best_C = tune_logit(train, anom_cols, base_cols, logit_grid, min_variance, use_coldest)
         has_spike = train["y_spike"].notna()
         y_spike_train = train.loc[has_spike, "y_spike"].astype(int)
-        sb = StandardScaler().fit(Xb_train[has_spike])
-        sw = StandardScaler().fit(Xw_train[has_spike])
-        logit_base = LogisticRegression(class_weight="balanced", max_iter=2000).fit(
-            sb.transform(Xb_train[has_spike]), y_spike_train)
-        logit_weather = LogisticRegression(class_weight="balanced", max_iter=2000).fit(
-            sw.transform(Xw_train[has_spike]), y_spike_train)
+        sb, logit_base = fit_logit(Xb_train[has_spike], y_spike_train, best_C["base"])
+        sw, logit_weather = fit_logit(Xw_train[has_spike], y_spike_train, best_C["weather"])
 
         rows.append(pd.DataFrame({
             "year": year,
@@ -169,6 +216,8 @@ def walk_forward(table, anom_cols, start, end, first_test_year, base_cols,
             # settings used by the two forests this year (kept for the paper)
             "rf_base_leaf": best["base"][0], "rf_base_max_features": round(best["base"][1], 2),
             "rf_weather_leaf": best["weather"][0], "rf_weather_max_features": round(best["weather"][1], 2),
+            # penalty used by the two logistic regressions this year (kept for the paper)
+            "logit_base_C": best_C["base"], "logit_weather_C": best_C["weather"],
         }, index=test.index))
     return pd.concat(rows), rf_weather, Xw_train.columns
 
