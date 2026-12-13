@@ -1,12 +1,12 @@
-\begin{tabular}{lrrrr}
+\begin{tabular}{lrrrrrr}
 \toprule
-& \multicolumn{2}{c}{2008--2015} & \multicolumn{2}{c}{2016--2026} \\
-\cmidrule(lr){2-3} \cmidrule(lr){4-5}
-Comparison & $R^2_{\mathrm{oos}}$ (\%) & $p$ & $R^2_{\mathrm{oos}}$ (\%) & $p$ \\
+& \multicolumn{3}{c}{2008--2015} & \multicolumn{3}{c}{2016--2026} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Comparison & $R^2_{\mathrm{oos}}$ (\%) & $p_{\mathrm{DM}}$ & $p_{\mathrm{CW}}$ & $R^2_{\mathrm{oos}}$ (\%) & $p_{\mathrm{DM}}$ & $p_{\mathrm{CW}}$ \\
 \midrule
-Base model vs naive average & $+11.4$ & 0.210 & $+38.8$ & $<0.001$ \\
-Linear: weather added & $-3.6$ & 0.169 & $-0.1$ & 0.841 \\
-Forest (no weather) vs base & $+9.9$ & 0.180 & $-3.0$ & 0.499 \\
-Forest: weather added & $-1.6$ & 0.360 & $+0.2$ & 0.857 \\
+Base model vs naive average & $+15.9$ & 0.038 & $<0.001$ & $+38.8$ & $<0.001$ & $<0.001$ \\
+Linear: weather added & $-2.4$ & 0.190 & 0.665 & $-0.1$ & 0.841 & 0.427 \\
+Forest (no weather) vs base & $+6.7$ & 0.196 & -- & $-1.6$ & 0.688 & -- \\
+Forest: weather added & $-2.2$ & 0.251 & -- & $-0.5$ & 0.708 & -- \\
 \bottomrule
 \end{tabular}
