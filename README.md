@@ -80,6 +80,5 @@ only, not the data, which keep the licences of their sources listed above.
 
 ## Use of AI tools
 
-Claude (Anthropic) was used to write and debug the code, to draft and revise the paper, and
-to review the project against the course requirements. The details are given in the
-appendix of the paper.
+Claude (Anthropic) was used to write and debug the code, to revise the paper, and
+to review the project. More details are given in the appendix of the paper.
