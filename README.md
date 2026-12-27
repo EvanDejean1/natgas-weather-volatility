@@ -10,7 +10,7 @@ volatility forecasts next week's volatility well, but the weather adds nothing o
 sample. After 2016, cold is associated with higher volatility in the same week only.
 
 - Paper: [`paper.pdf`](paper.pdf)
-- Video presentation: https://youtu.be/mAuTptCj5eY
+- Video presentation: https://youtu.be/w-vdQ69H1wU
 
 ## Repository structure
 
